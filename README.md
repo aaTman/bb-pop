@@ -1,5 +1,14 @@
 # bb-pop
 
+> **This is a fork.** Brightband made BB-DOP and BB-POP. Their project is
+> [brightbandtech/bb-pop](https://github.com/brightbandtech/bb-pop). They did not review or approve our additions.
+>
+> We add hourly live forecasts from public NOAA observations, maps of the contiguous United States and extra rain and
+> water vapor fields. Our code is in [`live/`](live/README.md).
+> See the [changelog](CHANGELOG.md), or open the [live maps](https://weather.espr.ai/bbdop).
+>
+> We did not change Brightband's code. The rest of this page is theirs.
+
 Inference code for two observation-space weather forecast models that forecast satellite, radiosonde, aircraft,
 surface and other observations directly, with no gridded analysis or physical model in between:
 

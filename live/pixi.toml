@@ -1,0 +1,12 @@
+# Isolated conda-forge environment. It only holds the NCEP BUFR reader (ncepbufr).
+# The uv environment in .venv stays untouched. A pixi.toml is used because pixi
+# reads [project] dependencies from pyproject.toml as PyPI packages and fails on bb-pop.
+[workspace]
+name = "bbdop-bufr"
+channels = ["conda-forge"]
+platforms = ["linux-64"]
+
+[dependencies]
+python = "3.12.*"
+nceplibs-bufr = ">=12.3.0"
+numpy = ">=2.0"
