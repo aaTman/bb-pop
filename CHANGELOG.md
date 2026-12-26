@@ -5,6 +5,13 @@ The weather dashboard shows this page without the lines that start with "Technic
 
 ## 2026-12-26
 
+### Forecasts wait their turn
+
+Our computers also do other work. A new forecast now waits until a running job is fully done.
+Some map updates can come later than before, or skip an hour.
+
+- Technical: The scheduler now reads the job queue, not only the current GPU load.
+
 ### Easier for others to run
 
 The maps do not change. We renamed the program that makes each forecast, because it now runs all day and not only at night.
