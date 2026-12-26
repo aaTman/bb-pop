@@ -1,18 +1,16 @@
-"""One-shot GPU forecast runner: switch the GPUs to the model container, run, then restore the old profile."""
+"""One-shot forecast runner for a GPU machine that we reach over SSH."""
 
 from __future__ import annotations
 
 import argparse
-import json
 import shlex
 import subprocess
-import time
-from collections.abc import Callable, Sequence
+from collections.abc import Sequence
 from pathlib import Path
 
+from bbdop.gpu_gate import GpuGate, Runner, load_gate
 from bbdop.site import load_site
 
-Runner = Callable[[Sequence[str]], str]
 REPO_ROOT = Path(__file__).resolve().parents[2]
 
 
@@ -35,34 +33,6 @@ def run_command(cmd: Sequence[str]) -> str:
 	return result.stdout
 
 
-def read_previous_profile(gpuctl_bin: str = "gpuctl", runner: Runner = run_command) -> str:
-	"""Read the current GPU profile and check that a switch is safe.
-
-	Args:
-		gpuctl_bin: Name or path of the gpuctl tool.
-		runner: Function that runs a command and returns its output.
-
-	Returns:
-		The profile name to restore after the run.
-
-	Raises:
-		RuntimeError: If gaming is active, a unit is busy, or the custom mode is mixed.
-	"""
-	status = json.loads(runner([gpuctl_bin, "status", "--json"]))
-	current: str = status["current"]
-	units: dict[str, dict[str, bool]] = status.get("units", {})
-	if current == "gaming" or units.get("gaming", {}).get("running"):
-		raise RuntimeError("Gaming is active; refusing to switch GPUs.")
-	busy = sorted(name for name, unit in units.items() if unit.get("running") and unit.get("busy"))
-	if busy:
-		raise RuntimeError(f"GPU units are busy: {', '.join(busy)}. Refusing to switch.")
-	if current != "custom":
-		return current
-	if any(unit.get("running") for unit in units.values()):
-		raise RuntimeError("Profile is custom mixed mode. Switch from custom mode first so restoration is clear.")
-	return "idle"
-
-
 def build_parser() -> argparse.ArgumentParser:
 	"""Construct the argument parser for bbdop-lambda.
 
@@ -70,14 +40,11 @@ def build_parser() -> argparse.ArgumentParser:
 		Configured ArgumentParser.
 	"""
 	site = load_site()
-	p = argparse.ArgumentParser(
-		prog="bbdop-lambda", description="Run a one-shot multi-GPU forecast in the model container."
-	)
-	p.add_argument("--ct", type=int, default=site.container, help="Container ID that runs the forecast.")
-	p.add_argument("--host", default=site.ssh_host, help="SSH host of the Proxmox node.")
-	p.add_argument("--data-root", default="/data", help="Instance root inside the container.")
-	p.add_argument("--gpuctl", default="gpuctl", help="Name or path of the gpuctl tool.")
-	p.add_argument("--keep-warm", action="store_true", help="Do not restore the previous profile at the end.")
+	p = argparse.ArgumentParser(prog="bbdop-lambda", description="Run a one-shot multi-GPU forecast over SSH.")
+	p.add_argument("--host", default=site.ssh_host, help="SSH name of the GPU machine.")
+	p.add_argument("--enter", default=site.enter, help="Command prefix that runs a command in the model's container.")
+	p.add_argument("--data-root", default=site.model_data_root, help="Data directory as the model sees it.")
+	p.add_argument("--keep-warm", action="store_true", help="Do not release the GPUs at the end.")
 	p.add_argument("--model", default="bb-pop", help="Model variant to run.")
 	p.add_argument("--init", default="2026-08-07T00", help="Initialization time.")
 	p.add_argument("--steps", type=int, default=2, help="Number of 6-hour steps.")
@@ -86,22 +53,22 @@ def build_parser() -> argparse.ArgumentParser:
 	p.add_argument("--products", default="surface,upper", help="Comma-separated products to decode.")
 	p.add_argument("--region", choices=("global", "conus"), default="global", help="Spatial output domain.")
 	p.add_argument("--resolution", type=float, default=0.25, help="Regional grid resolution in degrees.")
-	p.add_argument("--gpus", default="0,1,2,3", help="GPU indices inside the container.")
+	p.add_argument("--gpus", default="0,1,2,3", help="GPU indices as the model sees them.")
 	p.add_argument("--chunk", type=int, default=2, help="Members decoded together per GPU.")
-	p.add_argument("--out", default=None, help="Output directory inside the container.")
+	p.add_argument("--out", default=None, help="Output directory as the model sees it.")
 	p.add_argument("--decode-interval-hours", type=int, default=6, help="Spacing of CONUS output times in hours.")
-	p.add_argument("--obs-root", default=None, help="Observation stores directory inside the container.")
+	p.add_argument("--obs-root", default=None, help="Observation stores directory as the model sees it.")
 	p.add_argument(
 		"--sync-code",
 		action=argparse.BooleanOptionalAction,
 		default=REPO_ROOT.joinpath("src", "bbdop").is_dir(),
-		help="Copy the local bbdop sources into the container before the forecast.",
+		help="Copy the local bbdop sources to the GPU machine before the forecast.",
 	)
 	return p
 
 
 def build_forecast_command(args: argparse.Namespace) -> list[str]:
-	"""Build the ssh command that runs the forecast in the container.
+	"""Build the ssh command that runs the forecast.
 
 	Args:
 		args: Parsed arguments.
@@ -110,9 +77,8 @@ def build_forecast_command(args: argparse.Namespace) -> list[str]:
 		The command as an argument list.
 	"""
 	parts = [
-		"pct exec",
-		str(args.ct),
-		"-- /opt/bbdop/.venv/bin/bbdop-instance --root",
+		args.enter,
+		"/opt/bbdop/.venv/bin/bbdop-instance --root",
 		shlex.quote(args.data_root),
 		"forecast --model",
 		args.model,
@@ -141,13 +107,13 @@ def build_forecast_command(args: argparse.Namespace) -> list[str]:
 		parts += ["--obs-root", shlex.quote(args.obs_root)]
 	if args.out:
 		parts += ["--out", shlex.quote(args.out)]
-	return ["ssh", args.host, " ".join(parts)]
+	return ["ssh", args.host, " ".join(parts).strip()]
 
 
 def build_sync_command(args: argparse.Namespace, repo_root: str = str(REPO_ROOT)) -> list[str]:
-	"""Build the command that copies the bbdop sources into the container.
+	"""Build the command that copies the bbdop sources to the GPU machine.
 
-	The command packs src/bbdop/*.py, the probes, and the terrain with tar and unpacks it inside the container.
+	The command packs src/bbdop/*.py, the probes, and the terrain with tar and unpacks it in /opt/bbdop.
 
 	Args:
 		args: Parsed arguments.
@@ -157,47 +123,17 @@ def build_sync_command(args: argparse.Namespace, repo_root: str = str(REPO_ROOT)
 		The command as an argument list.
 	"""
 	pack = f"set -o pipefail; cd {shlex.quote(repo_root)} && tar -cf - src/bbdop/*.py assets/probes/*.npz assets/*.zarr"
-	unpack = f"pct exec {args.ct} -- tar --no-same-owner -xf - -C /opt/bbdop"
+	unpack = f"{args.enter} tar --no-same-owner -xf - -C /opt/bbdop".strip()
 	return ["bash", "-c", f"{pack} | ssh {shlex.quote(args.host)} {shlex.quote(unpack)}"]
 
 
-def restore_profile(
-	gpuctl_bin: str,
-	profile: str,
-	runner: Runner = run_command,
-	sleep: Callable[[float], None] = time.sleep,
-	retries: int = 3,
-	delay_seconds: float = 2.5,
-) -> None:
-	"""Restore a prior GPU switchboard profile, retrying if the 2-second poller lags.
-
-	Args:
-		gpuctl_bin: Name or path of the gpuctl tool.
-		profile: Target profile identifier to restore.
-		runner: Function that runs a command and returns its output.
-		sleep: Function that pauses for a number of seconds.
-		retries: Maximum attempts after exit code 3 busy lag.
-		delay_seconds: Delay between attempts in seconds.
-
-	Raises:
-		RuntimeError: If restoration still fails after retries.
-	"""
-	for attempt in range(retries):
-		try:
-			runner([gpuctl_bin, "switch", profile])
-			return
-		except RuntimeError as exc:
-			if "failed (3)" not in str(exc) or attempt + 1 >= retries:
-				raise
-			sleep(delay_seconds)
-
-
-def run_lambda_forecast(args: argparse.Namespace, runner: Runner = run_command) -> str:
-	"""Switch to the bbdop profile, run the forecast, and restore the old profile.
+def run_lambda_forecast(args: argparse.Namespace, runner: Runner = run_command, gate: GpuGate | None = None) -> str:
+	"""Take the GPUs, run the forecast, and give the GPUs back.
 
 	Args:
 		args: Parsed arguments.
 		runner: Function that runs a command and returns its output.
+		gate: GPU sharing module. Defaults to the one in the local settings.
 
 	Returns:
 		The standard output of the forecast command.
@@ -205,16 +141,16 @@ def run_lambda_forecast(args: argparse.Namespace, runner: Runner = run_command) 
 	Raises:
 		RuntimeError: If a safety check or a command fails.
 	"""
-	prev_profile = read_previous_profile(args.gpuctl, runner)
-	if prev_profile != "bbdop":
-		runner([args.gpuctl, "switch", "bbdop"])
+	gate = gate or load_gate()
+	previous = gate.check(runner)
+	gate.acquire(previous, runner)
 	try:
 		if args.sync_code:
 			runner(build_sync_command(args))
 		return runner(build_forecast_command(args))
 	finally:
-		if prev_profile != "bbdop" and not args.keep_warm:
-			restore_profile(args.gpuctl, prev_profile, runner=runner)
+		if not args.keep_warm:
+			gate.release(previous, runner)
 
 
 def main(argv: Sequence[str] | None = None) -> int:

@@ -3,7 +3,7 @@
 The flow has three steps.
 
 1. build-obs: copy Brightband's archive or grid a six-day NNJA-AI sample for a smoke test.
-2. latents: run bb-dop on the GPU container for each cycle and copy the latent files back.
+2. latents: run bb-dop on the GPU machine for each cycle and copy the latent files back.
 3. fit: pair the latents with ARCO-ERA5 targets, fit ridge probes, test them on 2026, and save them.
 """
 
@@ -396,7 +396,7 @@ def build_latent_script(
 	steps: int,
 	obs_dirs: Mapping[str, str] | None = None,
 ) -> str:
-	"""Build the shell script that runs a short forecast for each cycle in the container.
+	"""Build the shell script that runs a short forecast for each cycle on the GPU machine.
 
 	One background loop runs for each GPU. The cycles go round-robin to the loops.
 
@@ -404,7 +404,7 @@ def build_latent_script(
 		inits: Initialization times as YYYY-MM-DDTHH.
 		obs_root: Directory with one observation directory for each cycle, named YYYYMMDDTHH.
 		out_dir: Directory for the latent files, named YYYYMMDDTHH.pt.
-		gpus: GPU indices inside the container.
+		gpus: GPU indices as the model sees them.
 		model: Model name.
 		steps: Number of 6 hour steps.
 		obs_dirs: Optional override of the observation directory for some cycles.
@@ -412,7 +412,8 @@ def build_latent_script(
 	Returns:
 		The script text.
 	"""
-	lines = ["export BBPOP_WEIGHTS=/data/weights", f"mkdir -p {shlex.quote(out_dir)} || exit 1", "pids=()"]
+	root = shlex.quote(load_site().model_data_root)
+	lines = [f"export BBPOP_WEIGHTS={root}/weights", f"mkdir -p {shlex.quote(out_dir)} || exit 1", "pids=()"]
 	for slot, gpu in enumerate(gpus):
 		jobs = []
 		for init in inits[slot :: len(gpus)]:
@@ -420,7 +421,7 @@ def build_latent_script(
 			count = 16 if tag in {tag_of(t) for t in HOLDOUTS} else steps
 			obs = (obs_dirs or {}).get(init, f"{obs_root}/{tag}")
 			jobs.append(
-				f"CUDA_VISIBLE_DEVICES={gpu} /opt/bbdop/.venv/bin/bbdop-instance --root /data shard-worker "
+				f"CUDA_VISIBLE_DEVICES={gpu} /opt/bbdop/.venv/bin/bbdop-instance --root {root} shard-worker "
 				f"--model {shlex.quote(model)} --init {shlex.quote(init)} --steps {count} "
 				f"--member-ids 0 --device cuda:0 --obs {shlex.quote(obs)} "
 				f"--out-file {shlex.quote(out_dir + '/' + tag + '.pt')}"
@@ -438,38 +439,38 @@ def run_latents(
 	runner: Runner,
 	obs_dirs: Mapping[str, str] | None = None,
 ) -> None:
-	"""Stage observations, run the forecasts on the GPU container, and pull the latent files.
+	"""Stage observations, run the forecasts on the GPU machine, and pull the latent files.
 
 	Args:
 		inits: Initialization times as YYYY-MM-DDTHH.
-		args: Parsed arguments with host, ct, gpuctl, gpus, local_obs, local_latents, and model.
+		args: Parsed arguments with host, enter, gpus, local_obs, local_latents, and model.
 		runner: Function that runs a command and returns its output.
-		obs_dirs: Optional override of the container observation directory for some cycles.
+		obs_dirs: Optional override of the observation directory for some cycles.
 
 	Raises:
-		RuntimeError: If a safety check or a command fails. The GPU profile is restored first.
+		RuntimeError: If a safety check or a command fails. The GPUs are released first.
 	"""
-	from bbdop.lambda_run import read_previous_profile, restore_profile
-	from bbdop.overnight import build_pull_surface_command, build_stage_obs_command
+	from bbdop.gpu_gate import load_gate
+	from bbdop.live_forecast import build_pull_surface_command, build_stage_obs_command
 
-	previous = read_previous_profile(args.gpuctl, runner)
+	gate = load_gate()
+	previous = gate.check(runner)
 	obs = "/obs/hist2025" if args.smoke else "/obs/annual2025"
 	lat = "/latents/smoke" if args.smoke else "/latents/annual2025"
-	data_root = load_site().data_root
-	remote_obs = f"{data_root}{obs}"
-	remote_lat = f"{data_root}{lat}"
-	runner(build_stage_obs_command(Path(args.local_obs), remote_obs, args.host))
-	if read_previous_profile(args.gpuctl, runner) != previous:
-		raise RuntimeError("GPU profile changed while staging observations.")
-	if previous != "bbdop":
-		runner([args.gpuctl, "switch", "bbdop"])
+	site = load_site()
+	remote_obs = f"{site.data_root}{obs}"
+	remote_lat = f"{site.data_root}{lat}"
+	runner(build_stage_obs_command(Path(args.local_obs), remote_obs, args.host, site.owner))
+	if gate.check(runner) != previous:
+		raise RuntimeError("GPU state changed while staging observations.")
+	gate.acquire(previous, runner)
 	try:
 		gpus = [int(g) for g in args.gpus.split(",")]
-		script = build_latent_script(inits, f"/data{obs}", f"/data{lat}", gpus, args.model, args.steps, obs_dirs)
-		runner(["ssh", args.host, f"pct exec {args.ct} -- bash -c {shlex.quote(script)}"])
+		root = site.model_data_root
+		script = build_latent_script(inits, f"{root}{obs}", f"{root}{lat}", gpus, args.model, args.steps, obs_dirs)
+		runner(["ssh", args.host, f"{args.enter} bash -c {shlex.quote(script)}".strip()])
 	finally:
-		if previous != "bbdop":
-			restore_profile(args.gpuctl, previous, runner=runner)
+		gate.release(previous, runner)
 	runner(build_pull_surface_command(remote_lat, Path(args.local_latents), args.host))
 
 
@@ -670,10 +671,9 @@ def build_parser() -> argparse.ArgumentParser:
 	sub = p.add_subparsers(dest="command", required=True)
 	sub.add_parser("build-obs", help="Copy the Brightband archive or grid the short July sample.")
 	sub.add_parser("build-targets", help="Cache the annual ERA5 training and test targets.")
-	lat = sub.add_parser("latents", help="Run bb-dop on the GPU container for all cycles.")
+	lat = sub.add_parser("latents", help="Run bb-dop on the GPU machine for all cycles.")
 	lat.add_argument("--host", default=site.ssh_host)
-	lat.add_argument("--ct", type=int, default=site.container)
-	lat.add_argument("--gpuctl", default="gpuctl")
+	lat.add_argument("--enter", default=site.enter)
 	lat.add_argument("--gpus", default="0,1,2")
 	lat.add_argument("--model", choices=["bb-dop"], default="bb-dop")
 	sub.add_parser("fit", help="Fit the probes, test on 2026, and save them.")
@@ -732,7 +732,8 @@ def main(argv: Sequence[str] | None = None) -> int:
 		args.local_latents = str(latent_dir)
 		args.steps = 4 if args.smoke else 3
 		names = [i.strftime("%Y-%m-%dT%H") for i in [*inits, *holdouts]]
-		paths = {names[-1]: "/data/obs/demo"} if args.smoke else dict.fromkeys(names, "/data/obs/annual2025")
+		obs = f"{load_site().model_data_root}/obs"
+		paths = {names[-1]: f"{obs}/demo"} if args.smoke else dict.fromkeys(names, f"{obs}/annual2025")
 		run_latents(names, args, run_command, paths)
 	else:
 		report = run_fit(args.work, args.assets or args.work / "candidates", smoke=args.smoke)

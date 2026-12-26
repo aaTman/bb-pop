@@ -4,7 +4,7 @@
 
 *(Draft for human review and approval.)*
 
-This instance runs Brightband forecasts on GPUs in a separate container.
+This project runs Brightband forecasts on a separate GPU machine.
 The map shows hourly BB-DOP fields from hour 3 through hour 96 over the contiguous United States.
 The live rain and water vapor estimates use a full year of training.
 The rain layer still shows light rain over too large an area.
@@ -94,12 +94,11 @@ Their reference data include ground stations and IMERG satellite rain estimates.
 The first command needs public ERA5 data only.
 The second needs access to [Brightband's archive](https://app.earthmover.io/marketplace/brightband/bb-pop-inputs-gridded-global-observations).
 Use an Arraylake login or an `ARRAYLAKE_TOKEN` in the environment.
-Run the GPU step when the switchboard shows no active work.
+Run the GPU step when no other job uses the GPUs.
 
 ```bash
 uv run bbdop-train-probes build-targets
 uv run bbdop-train-probes build-obs
-gpuctl status
 uv run bbdop-train-probes latents --gpus 0,1,2,3
 OPENBLAS_NUM_THREADS=4 OMP_NUM_THREADS=4 uv run bbdop-train-probes fit
 ```
@@ -170,10 +169,11 @@ The upstream Brightband inference library lives in the [top directory](..) of th
 - [`regional.py`](src/bbdop/regional.py): Decodes latent states onto regional regular grids (such as CONUS at 0.25 degrees) as `xarray.Dataset` objects.
 - [`probe.py`](src/bbdop/probe.py): Fits L2-regularized linear probes on 512-channel latent states to predict new target variables.
 - [`multigpu.py`](src/bbdop/multigpu.py): Splits ensemble members across GPUs. Each member keeps its global noise stream.
-- [`lambda_run.py`](src/bbdop/lambda_run.py): Provides `bbdop-lambda`, a one-shot runner that switches GPUs, runs the forecast, and restores the old profile.
+- [`lambda_run.py`](src/bbdop/lambda_run.py): Provides `bbdop-lambda`, a one-shot runner that takes the GPUs, runs the forecast over SSH, and releases them.
 - [`bufr_extract.py`](src/bbdop/bufr_extract.py): Extracts prepbufr, radiance, and wind reports in the isolated pixi environment.
 - [`live_nomads.py`](src/bbdop/live_nomads.py): Downloads NCEP NOMADS BUFR files and grids them into 15 Zarr v3 observation stores.
-- [`overnight.py`](src/bbdop/overnight.py): Stages live observations, checks GPU availability, runs 96-hour hourly forecasts, and updates `latest`.
+- [`gpu_gate.py`](src/bbdop/gpu_gate.py): Lets a local module share the GPUs with other jobs.
+- [`live_forecast.py`](src/bbdop/live_forecast.py): Stages live observations, checks GPU availability, runs 96-hour hourly forecasts, and updates `latest`.
 - [`cli.py`](src/bbdop/cli.py): Provides the `bbdop-instance` command-line tool.
 
 Runtime weights, caches, observation stores, and forecast Zarr outputs stay isolated under `./instance/` (ignored by git):
@@ -187,11 +187,17 @@ Runtime weights, caches, observation stores, and forecast Zarr outputs stay isol
 Put the settings of your GPU machine in `instance/site.json`. Git ignores this file.
 
 ```json
-{"ssh_host": "gpu-host", "container": 100, "data_root": "/srv/bbdop-data"}
+{"ssh_host": "gpu-host", "data_root": "/srv/bbdop-data", "model_data_root": "/srv/bbdop-data"}
 ```
 
-The GPU runner expects a Proxmox container and `gpuctl`, our local tool that shares the GPUs between jobs.
-You can run `bbdop-instance` on any machine without them.
+The GPU machine needs a copy of this project in `/opt/bbdop`.
+You can add these settings:
+
+- `enter`: The command prefix for a container, such as `docker exec -i model`. Then set `model_data_root` to the data directory inside the container.
+- `owner`: The file owner (`user:group`) for copied observations.
+- `gpu_gate`: A Python module that shares the GPUs with other jobs. [`gpu_gate.py`](src/bbdop/gpu_gate.py) shows the three functions that it needs.
+
+You can run `bbdop-instance` on one machine without these settings.
 
 Check local instance status:
 
@@ -223,16 +229,16 @@ Run a BB-POP ensemble on four GPUs. The default `--chunk 2` uses about 17 GB on 
 uv run bbdop-instance --root ./instance forecast --model bb-pop --members 8 --gpus 0,1,2,3 --chunk 2 --stagger 3
 ```
 
-Run a one-shot forecast from another machine. The command reads `gpuctl status --json` and refuses to run when gaming is active or a unit is busy. It switches to `bbdop`, runs the forecast in the model container over SSH, and restores the old profile. Add `--keep-warm` to skip the restore:
+Run a one-shot forecast from another machine. The command runs the forecast over SSH. If you set `gpu_gate`, it stops when another job uses the GPUs and releases them at the end. Add `--keep-warm` to keep the GPUs:
 
 ```bash
 uv run bbdop-lambda --members 8 --steps 4 --region conus
 ```
 
-Run the overnight live 96-hour hourly CONUS scheduler (used by `bbdop-overnight.timer`):
+Run the newest live forecast, hourly out to 96 hours. Our `bbdop-live.timer` starts this command every five minutes. It does nothing if the forecast already exists:
 
 ```bash
-uv run bbdop-overnight
+uv run bbdop-live
 ```
 
 Run the upstream CLI directly against the isolated instance directories:
@@ -259,12 +265,3 @@ The code uses the [Apache License 2.0](https://www.apache.org/licenses/LICENSE-2
 The probe weights use [CC BY-NC-SA 4.0](assets/probes/LICENSE.md), as Brightband's model weights do. They are not for commercial use.
 Brightband did not review or approve this project.
 
-## Appendix A: Full Draft
-
-```markdown
-<img src="assets/icon.svg" width="64" height="64" alt="">
-
-# BBDOP
-
-Created in [T3 Code](https://t3.codes).
-```

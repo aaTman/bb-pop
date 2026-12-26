@@ -26,7 +26,7 @@ dev = [
 [project.scripts]
 bbdop-instance = "bbdop.cli:main"
 bbdop-lambda = "bbdop.lambda_run:main"
-bbdop-overnight = "bbdop.overnight:main"
+bbdop-live = "bbdop.live_forecast:main"
 bbdop-train-probes = "bbdop.train_probes:main"
 
 [build-system]

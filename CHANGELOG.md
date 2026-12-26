@@ -3,6 +3,16 @@
 This page lists changes to the BB-DOP weather maps that ESPR runs. Brightband made the BB-DOP model.
 The weather dashboard shows this page without the lines that start with "Technical".
 
+## 2026-12-26
+
+### Easier for others to run
+
+The maps do not change. We renamed the program that makes each forecast, because it now runs all day and not only at night.
+We also moved the parts that fit only our own computers out of the public code. Other people can now set it up more easily.
+
+- Technical: `bbdop-live` replaces `bbdop-overnight`. `live_forecast.py` replaces `overnight.py`.
+- Technical: `instance/site.json` now takes `model_data_root`, `enter`, `owner` and `gpu_gate`. It no longer takes `container`.
+
 ## 2026-12-25
 
 ### The code is now public
