@@ -173,7 +173,7 @@ def test_training_worker_failure_reaches_caller(tmp_path: Path) -> None:
 def test_training_uses_staged_weights_and_skips_empty_slots() -> None:
 	"""Use the local checkpoint even when only one GPU receives a cycle."""
 	script = build_latent_script(["2025-07-11T00"], "/obs", "/out", [0, 1], "bb-dop", 4)
-	assert "BBPOP_WEIGHTS=/data/weights" in script
+	assert "BBPOP_WEIGHTS=/srv/bbdop-data/weights" in script
 	assert "() &" not in script
 
 
@@ -277,11 +277,10 @@ def test_annual_gpu_staging_uses_a_separate_archive(tmp_path: Path, monkeypatch:
 	commands: list[list[str]] = []
 	monkeypatch.setattr(trainer, "load_training_records", lambda *_: pytest.fail("sample data requested"))
 	monkeypatch.setattr("bbdop.lambda_run.run_command", lambda cmd: commands.append(cmd) or "")
-	monkeypatch.setattr("bbdop.lambda_run.read_previous_profile", lambda *args: "bbdop")
 	assert trainer.main(["--work", str(tmp_path), "latents", "--gpus", "0,1,2"]) == 0
 	stage, worker, pull = commands
 	assert "annual2025" in stage[-1]
-	assert worker[-1].count("--obs /data/obs/annual2025 ") == 374
+	assert worker[-1].count("--obs /srv/bbdop-data/obs/annual2025 ") == 374
 	assert worker[-1].count("--steps 16 ") == 9
 	assert worker[-1].count("--steps 3 ") == 365
 	assert len(worker[-1]) < 128 * 1024

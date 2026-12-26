@@ -1,4 +1,4 @@
-"""Overnight hourly forecast scheduler for live NOMADS observations and CONUS 96-hour runs."""
+"""Hourly live forecast: NOMADS observations in, 96 hours of CONUS maps out."""
 
 from __future__ import annotations
 
@@ -10,20 +10,14 @@ from collections.abc import Callable, Sequence
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
-from bbdop.lambda_run import (
-	REPO_ROOT,
-	Runner,
-	read_previous_profile,
-	run_command,
-	run_lambda_forecast,
-)
+from bbdop.gpu_gate import GpuGate, Runner, load_gate
+from bbdop.lambda_run import REPO_ROOT, run_command, run_lambda_forecast
 from bbdop.lambda_run import build_parser as build_lambda_parser
 from bbdop.live_nomads import DEFAULT_CACHE_DIR, DEMO_OBS_DIR, build_live_obs, target_utc_hour
 from bbdop.site import load_site
 
 ObsBuilder = Callable[[dt.datetime, Path], dict[str, dict[str, dict[str, int]]]]
-ProfileReader = Callable[[str, Runner], str]
-LambdaRunner = Callable[[argparse.Namespace, Runner], str]
+LambdaRunner = Callable[[argparse.Namespace, Runner, GpuGate], str]
 
 
 def parse_init_hour(init: str | None) -> dt.datetime:
@@ -59,23 +53,23 @@ def update_latest_symlink(forecasts_dir: Path, target_name: str) -> Path:
 	return link_path
 
 
-def build_stage_obs_command(local_obs_dir: Path, remote_obs_dir: str, host: str) -> list[str]:
+def build_stage_obs_command(local_obs_dir: Path, remote_obs_dir: str, host: str, owner: str = "") -> list[str]:
 	"""Build command to stream local observation Zarr stores to the GPU host.
 
 	Args:
 		local_obs_dir: Local observation directory.
-		remote_obs_dir: Target directory on the Proxmox host.
+		remote_obs_dir: Target directory on the GPU machine.
 		host: SSH host name.
+		owner: Owner (user:group) to set on the copy. Empty to leave it alone.
 
 	Returns:
 		Command argument list.
 	"""
 	pack = f"tar -cf - -C {shlex.quote(str(local_obs_dir))} ."
-	unpack = (
-		f"mkdir -p {shlex.quote(remote_obs_dir)} && "
-		f"tar -xf - -C {shlex.quote(remote_obs_dir)} && "
-		f"chown -R 100000:100000 {shlex.quote(remote_obs_dir)}"
-	)
+	remote = shlex.quote(remote_obs_dir)
+	unpack = f"mkdir -p {remote} && tar -xf - -C {remote}"
+	if owner:
+		unpack += f" && chown -R {shlex.quote(owner)} {remote}"
 	return ["bash", "-c", f"set -o pipefail; {pack} | ssh {shlex.quote(host)} {shlex.quote(unpack)}"]
 
 
@@ -83,7 +77,7 @@ def build_pull_surface_command(remote_zarr_dir: str, local_zarr_dir: Path, host:
 	"""Build command to stream a CONUS Zarr store back from the GPU host.
 
 	Args:
-		remote_zarr_dir: Remote Zarr directory on the Proxmox host.
+		remote_zarr_dir: Remote Zarr directory on the GPU machine.
 		local_zarr_dir: Local Zarr destination directory.
 		host: SSH host name.
 
@@ -109,21 +103,21 @@ def default_obs_builder(target: dt.datetime, obs_dir: Path) -> dict[str, dict[st
 	return build_live_obs(target=target, out_dir=obs_dir, cache_dir=DEFAULT_CACHE_DIR, template_dir=DEMO_OBS_DIR)
 
 
-def run_overnight(
+def run_live_forecast(
 	args: argparse.Namespace,
 	obs_builder: ObsBuilder = default_obs_builder,
-	profile_reader: ProfileReader = read_previous_profile,
 	runner: Runner = run_command,
 	lambda_runner: LambdaRunner = run_lambda_forecast,
+	gate: GpuGate | None = None,
 ) -> dict[str, object]:
 	"""Stage live observations, check GPU availability, and run a 96-hour hourly forecast.
 
 	Args:
 		args: Parsed CLI arguments.
 		obs_builder: Callable that creates live Zarr v3 observation stores.
-		profile_reader: Callable that validates GPU idle status.
 		runner: Subprocess command runner.
 		lambda_runner: Callable that executes bbdop-lambda.
+		gate: GPU sharing module. Defaults to the one in the local settings.
 
 	Returns:
 		Status dictionary suitable for JSON output.
@@ -147,24 +141,21 @@ def run_overnight(
 	if args.refresh_obs or not (local_obs_dir / "surface.zarr").is_dir():
 		obs_builder(target, local_obs_dir)
 
+	gate = gate or load_gate()
 	try:
-		profile_reader(args.gpuctl, runner)
+		gate.check(runner)
 	except RuntimeError as exc:
 		return {"status": "waiting_for_gpus", "init": init_iso, "reason": str(exc)}
 
-	data_root = load_site().data_root
-	remote_obs = f"{data_root}/obs/live_{tag}"
-	remote_forecast = f"{data_root}/forecasts/{forecast_name}"
-	runner(build_stage_obs_command(local_obs_dir, remote_obs, args.host))
+	site = load_site()
+	remote_obs = f"{site.data_root}/obs/live_{tag}"
+	remote_forecast = f"{site.data_root}/forecasts/{forecast_name}"
+	runner(build_stage_obs_command(local_obs_dir, remote_obs, args.host, site.owner))
 
 	lambda_args = build_lambda_parser().parse_args(
 		[
-			"--ct",
-			str(args.ct),
 			"--host",
 			args.host,
-			"--gpuctl",
-			args.gpuctl,
 			"--model",
 			args.model,
 			"--members",
@@ -186,12 +177,12 @@ def run_overnight(
 			"--chunk",
 			str(args.chunk),
 			"--obs-root",
-			f"/data/obs/live_{tag}",
+			f"{site.model_data_root}/obs/live_{tag}",
 			"--out",
-			f"/data/forecasts/{forecast_name}",
+			f"{site.model_data_root}/forecasts/{forecast_name}",
 		]
 	)
-	lambda_runner(lambda_args, runner)
+	lambda_runner(lambda_args, runner, gate)
 
 	local_forecast_dir.mkdir(parents=True, exist_ok=True)
 	with TemporaryDirectory(dir=local_forecast_dir) as tmp:
@@ -206,28 +197,26 @@ def run_overnight(
 
 
 def build_parser() -> argparse.ArgumentParser:
-	"""Construct the argument parser for bbdop-overnight.
+	"""Construct the argument parser for bbdop-live.
 
 	Returns:
 		Configured ArgumentParser.
 	"""
 	site = load_site()
-	parser = argparse.ArgumentParser(prog="bbdop-overnight", description="Run overnight hourly 96h live forecast.")
+	parser = argparse.ArgumentParser(prog="bbdop-live", description="Run the newest hourly 96 h live forecast.")
 	parser.add_argument("--root", default=str(REPO_ROOT / "instance"), help="Local instance root directory.")
 	parser.add_argument("--init", default=None, help="Target UTC hour YYYY-MM-DDTHH (default: now - 45 min).")
 	parser.add_argument("--model", default="bb-dop", help="Model variant to run.")
 	parser.add_argument("--members", type=int, default=1, help="Number of ensemble members.")
-	parser.add_argument("--ct", type=int, default=site.container, help="Container ID on Proxmox host.")
 	parser.add_argument("--host", default=site.ssh_host, help="SSH host name.")
-	parser.add_argument("--gpuctl", default="gpuctl", help="Path to gpuctl binary.")
-	parser.add_argument("--gpus", default="0,1,2,3", help="GPU indices inside the container.")
+	parser.add_argument("--gpus", default="0,1,2,3", help="GPU indices as the model sees them.")
 	parser.add_argument("--chunk", type=int, default=2, help="Members decoded together per GPU.")
 	parser.add_argument("--refresh-obs", action="store_true", help="Rebuild live observations even if staged.")
 	return parser
 
 
 def main(argv: Sequence[str] | None = None) -> int:
-	"""Run the bbdop-overnight CLI.
+	"""Run the bbdop-live CLI.
 
 	Args:
 		argv: Optional argument list.
@@ -236,7 +225,7 @@ def main(argv: Sequence[str] | None = None) -> int:
 		Exit code 0 on success.
 	"""
 	args = build_parser().parse_args(argv)
-	result = run_overnight(args)
+	result = run_live_forecast(args)
 	print(json.dumps(result))
 	return 0
 
